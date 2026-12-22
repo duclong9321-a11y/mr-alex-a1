@@ -89,6 +89,11 @@ main{padding:4px 28px 80px;max-width:1180px}
 .sw input:checked{background:var(--ink);border-color:var(--ink)}
 .sw input:checked::after{transform:translateX(18px);background:var(--on-ink)}
 
+.vsel{display:inline-flex;align-items:center;gap:8px;max-width:100%}
+.vsel label{display:inline-flex;align-items:center;gap:8px;font-size:.875rem;color:var(--soft);min-width:0;white-space:nowrap}
+.vsel select{width:200px;min-width:0;min-height:36px;border:1px solid var(--line);border-radius:var(--r);background:var(--sheet);color:var(--text);padding:4px 8px;font-size:.875rem;text-overflow:ellipsis}
+.vsel .btn{white-space:nowrap;flex:none}
+
 /* ---------- từ + nhịp trọng âm (điểm nhấn của giao diện) ---------- */
 .syl{display:inline-flex;flex-wrap:wrap;column-gap:.32em;line-height:1.2;font-size:1.375rem}
 .syl .w{display:inline-flex}
@@ -294,6 +299,7 @@ textarea{width:100%;min-height:76px;border:1px solid var(--line);border-radius:v
   .word .c4{grid-column:3;grid-row:1}
 }
 @media (max-width:620px){
+  .vsel select{width:168px}
   h1{font-size:1.4375rem}
   .cells{grid-template-columns:repeat(2,1fr)}
   .cell{padding:10px 11px 12px;min-height:172px}
@@ -328,6 +334,7 @@ textarea{width:100%;min-height:76px;border:1px solid var(--line);border-radius:v
 <div class="toasts" id="toasts" role="status" aria-live="polite"></div>
 <dialog id="dlg" class="dlg"></dialog>
 <input type="file" id="file" accept=".json,application/json" multiple hidden>
+<input type="file" id="mp3" accept=".mp3,audio/mpeg" multiple hidden>
 <script>
 /* =====================================================================
    DỮ LIỆU BÀI HỌC. Sửa trực tiếp tại đây hoặc import JSON trong ứng dụng.
@@ -745,7 +752,7 @@ function ask({ title, body, buttons }) {
 const STORE_KEY = 'mralex_a1_v1';
 const blankState = () => ({
   v: 1, lessons: {}, progress: {}, known: {}, review: {}, mistakes: {}, notes: {}, days: [],
-  settings: { theme: 'auto', accent: 'en-US', rate: 0.85, sort: 'order', seq: false, unlocked: [], hint: true, count: 10, timed: false, easyFirst: true, last: null, gap: false }
+  settings: { theme: 'auto', accent: 'en-US', rate: 0.85, sort: 'order', seq: false, unlocked: [], hint: true, count: 10, timed: false, easyFirst: true, last: null, gap: false, voice: '' }
 });
 let storageOK = true;
 let S = loadState();
@@ -836,47 +843,144 @@ const activeMistakes = () => Object.entries(S.mistakes).map(([k, m]) => ({ m, w:
 /* =====================================================================
    3. GIỌNG ĐỌC, GHI ÂM
    ===================================================================== */
-const TTS = {
-  voices: [], tok: 0, warned: false, last: '',
-  init() {
-    if (!('speechSynthesis' in window)) return;
-    const f = () => { this.voices = speechSynthesis.getVoices().filter(v => /^en([-_]|$)/i.test(v.lang)); };
-    f(); speechSynthesis.addEventListener?.('voiceschanged', f);
+/* ---------- audio gốc .mp3: ưu tiên phát trước, không có thì mới dùng giọng máy ----------
+   Đặt file vào thư mục audio/ cạnh index.html, hoặc nạp ở mục Quản lý dữ liệu (lưu trong IndexedDB, tách khỏi localStorage).
+   Tên file lấy từ chính câu đọc: "I'm fine. Thanks." -> audio/im-fine-thanks.mp3 */
+const Clip = {
+  dir: 'audio/', keys: new Set(), mem: new Map(), miss: new Set(), db: null, el: null, done: null,
+  name: t => String(t).toLowerCase().normalize('NFD').replace(/[\u0300-\u036f'’‘]/g, '').replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 90).replace(/-$/, ''),
+  req: r => new Promise((ok, no) => { r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error); }),
+  store(mode) { return this.db.transaction('mp3', mode).objectStore('mp3'); },
+  async init() {
+    try {
+      const o = indexedDB.open('mralex_a1_audio', 1); o.onupgradeneeded = () => o.result.createObjectStore('mp3');
+      this.db = await this.req(o); (await this.req(this.store('readonly').getAllKeys())).forEach(k => this.keys.add(k));
+      const n = $('#mp3n'); if (n) n.textContent = this.keys.size;
+    } catch { this.db = null; }
   },
-  FEMALE: /female|samantha|ava|allison|susan|zira|jenny|aria|michelle|ana\b|victoria|karen|moira|tessa|hazel|sonia|libby|serena|kate|martha|stephanie|fiona|emma|nicky|joanna|catherine|google us english/i,
-  MALE: /\bmale|david|mark|guy|davis|tony|jason|\beric|christopher|roger|steffan|brian|andrew|alex\b|fred|\btom\b|daniel|george|ryan|thomas|oliver|arthur|aaron|evan|nathan|reed|rocko|eddy/i,
-  JUNK: /albert|bad news|bahh|bells|boing|bubbles|cellos|good news|jester|organ|superstar|trinoids|whisper|wobble|zarvox|grandma|grandpa|flo\b|shelley|sandy|junior|ralph|kathy/i,
-  pick(gender) {
-    const acc = S.settings.accent, norm = v => v.lang.replace('_', '-').toLowerCase();
-    let l = this.voices.filter(v => !this.JUNK.test(v.name)); if (!l.length) l = this.voices;
-    const same = l.filter(v => norm(v).startsWith(acc.toLowerCase())); if (same.length) l = same;
-    const score = v => (/natural|neural|premium|enhanced|siri/i.test(v.name) ? 4 : 0) + (/google|samantha|daniel/i.test(v.name) ? 2 : 0) + (v.default ? 1 : 0);
-    const isG = v => gender === 'm' ? this.MALE.test(v.name) : this.FEMALE.test(v.name) && !this.MALE.test(v.name);
-    const g = l.filter(isG), best = (g.length ? g : l).sort((a, b) => score(b) - score(a))[0];
-    return { voice: best || null, exact: !!g.length };
+  async add(files) {
+    const known = new Set(allTexts().map(x => this.name(x.text))), odd = []; let n = 0, kept = true;
+    for (const f of files) {
+      const k = this.name(f.name.replace(/\.[^.]+$/, '')); if (!known.has(k)) { odd.push(f.name); continue; }
+      this.mem.set(k, f); this.keys.add(k); n++;
+      if (this.db) try { await this.req(this.store('readwrite').put(f, k)); } catch { kept = false; } else kept = false;
+    }
+    return { n, odd, kept };
   },
-  stop() { this.tok++; if ('speechSynthesis' in window) speechSynthesis.cancel(); $$('.ic.on').forEach(b => b.classList.remove('on')); $$('.ln.now').forEach(b => b.classList.remove('now')); },
-  say(text, { rate, gender = 'f', keep = false } = {}) {
-    if (!keep) this.stop();
-    const my = this.tok; this.last = text;
+  async clear() { this.keys.clear(); this.mem.clear(); this.miss.clear(); if (this.db) try { await this.req(this.store('readwrite').clear()); } catch { /* bỏ qua */ } },
+  async source(k) {
+    if (this.keys.has(k)) {
+      let b = this.mem.get(k); if (!b && this.db) try { b = await this.req(this.store('readonly').get(k)); } catch { /* bỏ qua */ }
+      if (b) return URL.createObjectURL(b);
+    }
+    return this.miss.has(k) ? null : this.dir + k + '.mp3';
+  },
+  async play(text, rate, alive) { // true: đã phát xong; false: không có hoặc không phát được
+    const k = this.name(text); if (!k) return false;
+    const src = await this.source(k); if (!src || !alive()) return false;
+    const own = src.startsWith('blob:');
     return new Promise(res => {
-      if (!('speechSynthesis' in window)) { this.warn(); return res(false); }
-      const u = new SpeechSynthesisUtterance(String(text).replace(/…/g, ' ').replace(/\s+/g, ' '));
-      const { voice, exact } = this.pick(gender);
-      u.lang = voice ? voice.lang.replace('_', '-') : S.settings.accent; if (voice) u.voice = voice;
-      u.rate = rate || S.settings.rate; u.pitch = gender === 'm' && !exact ? .75 : 1;
-      let done = false;
-      const end = ok => { if (done) return; done = true; clearTimeout(to); res(ok && my === this.tok); };
-      const to = setTimeout(() => end(true), 3000 + String(text).length * 170 / u.rate);
-      u.onend = () => end(true);
-      u.onerror = e => { if (!['interrupted', 'canceled'].includes(e.error)) this.warn(); end(false); };
-      this.u = u; // giữ tham chiếu để Chrome không thu hồi giữa chừng
-      setTimeout(() => { if (my === this.tok) { speechSynthesis.resume(); speechSynthesis.speak(u); } else end(false); }, 40);
+      const a = this.el = new Audio(); let on = false, slow;
+      const end = r => { if (this.done !== end) return; this.done = null; clearTimeout(slow); a.onended = a.onerror = a.onplaying = null; a.pause(); if (own) URL.revokeObjectURL(src); res(r); };
+      this.done = end; a.onplaying = () => { on = true; clearTimeout(slow); }; a.onended = () => end(true);
+      a.onerror = () => { if (!own && !on) this.miss.add(k); end(false); };
+      a.preload = 'auto'; a.src = src; a.defaultPlaybackRate = a.playbackRate = rate; slow = setTimeout(() => end(false), 1500);
+      a.play().catch(() => { if (!a.error) end(false); });
     });
   },
-  warn() { if (this.warned) return; this.warned = true; toast('Máy chưa có giọng đọc tiếng Anh. Hãy mở bằng Chrome, Edge hoặc Safari, hoặc cài giọng English trong phần cài đặt ngôn ngữ của máy.', 8000); }
+  stop() { this.done?.(false); }
 };
-TTS.init();
+
+/* ---------- giọng máy (Web Speech API) ---------- */
+const ACCENTS = { 'en-US': 'Giọng Mỹ (en-US)', 'en-GB': 'Giọng Anh (en-GB)', 'en-AU': 'Giọng Úc (en-AU)' };
+const vLang = v => v.lang.replace('_', '-'), vKey = v => v.name + '|' + vLang(v);
+const TTS = {
+  ok: 'speechSynthesis' in window && 'SpeechSynthesisUtterance' in window,
+  voices: [], sig: '', tok: 0, last: '', bad: new Set(), told: 0,
+  FEMALE: /female|samantha|\bava\b|allison|susan|zira|jenny|aria|michelle|\bana\b|victoria|karen|moira|tessa|hazel|sonia|libby|maisie|serena|\bkate\b|martha|stephanie|fiona|emma|nicky|joanna|catherine|natasha|\bzoe\b|noelle|joelle|matilda|google us english/i,
+  MALE: /\bmale|david|\bmark\b|\bguy\b|davis|\btony\b|jason|\beric\b|christopher|roger|steffan|brian|andrew|\balex\b|\bfred\b|\btom\b|daniel|george|ryan|thomas|oliver|arthur|aaron|\bevan\b|nathan|\blee\b|william|\breed\b|rocko|eddy|grandpa|ralph|junior|albert/i,
+  JOKE: /bad news|bahh|\bbells\b|boing|bubbles|cellos|good news|jester|\borgan\b|superstar|trinoids|whisper|wobble|zarvox|deranged|hysterical|pipe organ/i,
+  ROBOT: /albert|\bfred\b|eddy|\bflo\b|grandma|grandpa|\breed\b|rocko|sandy|shelley|junior|ralph|kathy|espeak/i,
+  init() {
+    if (!this.ok) return;
+    const load = () => this.load(); load();
+    speechSynthesis.onvoiceschanged = load; [250, 1000, 3000].forEach(t => setTimeout(load, t)); // Chrome có lúc không báo voiceschanged
+  },
+  load() {
+    let l = []; try { l = speechSynthesis.getVoices() || []; } catch { /* bỏ qua */ }
+    this.voices = uniqBy([...l].filter(v => v && v.name && ACCENTS[vLang(v)] && !this.JOKE.test(v.name)), vKey).sort((a, b) => this.rank(b) - this.rank(a));
+    const s = this.voices.map(vKey).join(); if (s !== this.sig) { this.sig = s; this.paint(); }
+  },
+  // Natural/Neural/Online > Enhanced/Premium > Google US/UK English > giọng thường của máy > giọng robot
+  rank(v) {
+    const n = v.name, t = /natural|neural|\bonline\b/i.test(n) ? 4 : /enhanced|premium/i.test(n) ? 3 : /^google (us|uk) english/i.test(n) ? 2 : this.ROBOT.test(n) ? 0 : 1;
+    return t * 10 + (v.default ? 4 : 0) + (/samantha|daniel|karen/i.test(n) ? 2 : 0) + (this.FEMALE.test(n) ? 1 : 0);
+  },
+  sex(v) { return this.MALE.test(v.name) && !/female/i.test(v.name) ? 'm' : 'f'; },
+  chosen() { return this.voices.find(v => vKey(v) === S.settings.voice) || null; },
+  auto(skipBad = true) { const l = this.voices.filter(v => vLang(v) === S.settings.accent); return (skipBad && l.find(v => !this.bad.has(vKey(v)))) || l[0] || null; },
+  plan(gender) { // thứ tự thử: giọng ưu tiên, giọng có sẵn trong máy, rồi chỉ đặt u.lang
+    const main = [this.chosen(), this.auto()].find(v => v && !this.bad.has(vKey(v))) || null; let v = main, pitch = 1;
+    if (gender === 'm' && main) { // người B trong hội thoại: đổi sang giọng khác giới với giọng chính
+      const want = this.sex(main) === 'm' ? 'f' : 'm', l = this.voices.filter(x => this.sex(x) === want && this.rank(x) >= 10 && !this.bad.has(vKey(x)));
+      v = l.find(x => vLang(x) === vLang(main)) || l[0] || main; if (v === main) pitch = want === 'm' ? .75 : 1.25;
+    }
+    const local = this.voices.filter(x => x !== v && x.localService !== false && !this.bad.has(vKey(x))), same = local.find(x => vLang(x) === S.settings.accent);
+    return [...new Set([v, same || local[0] || null, null])].filter((x, i, a) => x || i === a.length - 1).map(x => ({ voice: x, pitch: x === v || !x ? pitch : 1 }));
+  },
+  stop() { this.tok++; Clip.stop(); if (this.ok) speechSynthesis.cancel(); $$('.ic.on').forEach(b => b.classList.remove('on')); $$('.ln.now').forEach(b => b.classList.remove('now')); },
+  async say(text, { rate, gender = 'f', keep = false, voiceOnly = false, onvoice } = {}) {
+    if (!keep) this.stop();
+    const my = this.tok, alive = () => my === this.tok, r = rate || S.settings.rate; this.last = text;
+    if (!voiceOnly && await Clip.play(text, r, alive)) return alive();
+    if (!alive()) return false;
+    if (!this.ok) { this.warn('Trình duyệt này không hỗ trợ đọc tiếng Anh. Hãy mở bằng Chrome, Edge hoặc Safari.'); return false; }
+    if (!this.voices.length) this.load();
+    const words = String(text).replace(/…/g, ' ').replace(/\s+/g, ' ').trim(), plan = this.plan(gender);
+    for (const [i, p] of plan.entries()) {
+      const out = await this.once(words, p, r, alive, () => { if (i && plan[0].voice) this.note(plan[0].voice, p.voice); onvoice?.(p.voice); });
+      if (!alive() || out === 'stop') return false;
+      if (out === 'ok') return true;
+      if (out === 'blocked') { this.warn('Chrome chưa cho phát tiếng. Hãy bấm vào trang một lần rồi bấm lại nút loa.'); return false; }
+      if (p.voice) this.bad.add(vKey(p.voice)); // giọng hỏng: bỏ qua cho tới khi mở lại trang hoặc chọn lại
+    }
+    this.bad.clear();
+    this.warn('Không phát được tiếng. Hãy thoát hẳn Chrome (Cmd+Q) rồi mở lại, hoặc chọn giọng khác ở ô Giọng đọc.');
+    return false;
+  },
+  once(text, { voice, pitch }, rate, alive, started) {
+    return new Promise(res => {
+      const u = new SpeechSynthesisUtterance(text); window.__activeUtterance = u; // giữ tham chiếu toàn cục để Chrome không dọn rác giữa chừng
+      u.lang = voice ? vLang(voice) : S.settings.accent; if (voice) try { u.voice = voice; } catch { /* chỉ dùng u.lang */ }
+      u.rate = rate; u.pitch = pitch; u.volume = 1;
+      let over = false, on = false, timer; const end = x => { if (over) return; over = true; clearTimeout(timer); res(x); };
+      const begin = () => { if (on || over) return; on = true; clearTimeout(timer); timer = setTimeout(() => end('ok'), 4000 + text.length * 170 / rate); started(); };
+      u.onstart = u.onboundary = begin; u.onend = () => end(on ? 'ok' : 'fail');
+      u.onerror = e => end(!alive() || /interrupted|canceled/.test(e.error) ? 'stop' : e.error === 'not-allowed' ? 'blocked' : 'fail');
+      speechSynthesis.cancel(); speechSynthesis.resume();
+      setTimeout(() => { // không gọi cancel() và speak() liền nhau: Chrome hay nuốt lệnh
+        if (!alive()) return end('stop');
+        timer = setTimeout(() => end('fail'), voice && voice.localService === false ? 3000 : 2500); // không có onstart: giọng bị treo
+        try { speechSynthesis.speak(u); } catch { end('fail'); }
+      }, 60);
+    });
+  },
+  note(from, to) { this.warn(`Giọng ${from.name} không phát được, đang dùng ${to ? to.name : 'giọng mặc định của máy'}.`); },
+  warn(m) { if (Date.now() - this.told < 1500) return; this.told = Date.now(); toast(m, 7000); },
+  /* ô chọn giọng */
+  options() {
+    const a = this.auto(false), c = this.chosen();
+    return `<option value="">Tự động${a ? ': ' + esc(a.name) : ''}</option>` + Object.entries(ACCENTS).map(([k, t]) => { const l = this.voices.filter(v => vLang(v) === k); return l.length ? `<optgroup label="${t}">${l.map(v => `<option value="${esc(vKey(v))}" ${v === c ? 'selected' : ''}>${esc(v.name)}</option>`).join('')}</optgroup>` : ''; }).join('');
+  },
+  paint() { $$('[data-c=voice]').forEach(s => { s.innerHTML = this.options(); }); $$('[data-a=accent]').forEach(b => b.setAttribute('aria-pressed', b.dataset.v === S.settings.accent)); },
+  choose(k) {
+    const v = this.voices.find(x => vKey(x) === k); if (v) this.bad.delete(k);
+    S.settings.voice = v ? k : ''; if (v) S.settings.accent = vLang(v); else if (S.settings.accent === 'en-AU') S.settings.accent = 'en-US';
+    save(); this.paint();
+  },
+  test() { this.bad.clear(); this.told = 0; this.say("Hello! Nice to meet you. What's your name?", { voiceOnly: true, onvoice: v => { this.told = 0; this.warn(`Đang phát bằng ${v ? v.name : 'giọng mặc định của máy'}. Nếu không nghe thấy, hãy kiểm tra âm lượng máy và xem tab này có bị tắt tiếng không.`); } }); }
+};
+Clip.init(); TTS.init();
 const sayOf = v => v.say || v.word.replace(/…/g, ' ');
 
 const REC_BLOCKED = 'Trình duyệt không cho dùng micro khi mở file trực tiếp hoặc bạn chưa cấp quyền. Bạn vẫn nghe mẫu, xem IPA và đọc theo bình thường.';
@@ -1324,6 +1428,21 @@ function download(name, obj) {
   const u = URL.createObjectURL(new Blob([JSON.stringify(obj, null, 2)], { type: 'application/json' })), a = Object.assign(document.createElement('a'), { href: u, download: name });
   document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(u), 4000);
 }
+function allTexts() { // mọi câu có nút loa, để đặt tên file .mp3
+  const out = [];
+  for (const id of ROADMAP.map(r => r.id)) {
+    const L = getLesson(id); if (!L) continue;
+    const add = t => t && out.push({ lid: id, text: String(t).trim() });
+    L.vocab.forEach(v => { add(sayOf(v)); add(v.example_en); }); L.patterns.forEach(p => p.examples.forEach(x => add(x.en))); L.speaking.forEach(s => { add(s.question_en); add(s.answer_en); });
+    L.shadowing.forEach(d => d.lines.forEach(x => add(x.en))); (L.review?.grammar || []).forEach(g => g.examples.forEach(x => add(x.en)));
+    L.exercises.forEach(e => { add(e.audio_text); if (e.type === 'order' || e.type === 'type') add(e.answer); if (e.type === 'fill') add(e.sentence_en.replace(/_{2,}/, e.answer)); });
+  }
+  return uniqBy(out, x => Clip.name(x.text));
+}
+async function addClips(files) {
+  const { n, odd, kept } = await Clip.add(files); if (route().p !== 'data') return; keepY(render);
+  $('#mp3out').innerHTML = (n ? `<li class="s">Đã nạp ${n} file .mp3.</li>` : '') + (n && !kept ? '<li class="e">Trình duyệt không cho lưu lâu dài, audio sẽ mất khi đóng trang.</li>' : '') + (odd.length ? `<li class="e">Bỏ qua ${odd.length} file có tên không khớp câu nào: ${esc(odd.slice(0, 5).join(', '))}${odd.length > 5 ? '…' : ''}. Hãy đặt tên theo danh sách tải về.</li>` : '');
+}
 const importBox = () => `<div class="drop" id="drop"><button class="btn main" data-a="pick-file">Chọn file .json</button><span class="soft">hoặc kéo thả file vào đây</span></div>
   <label for="paste" style="display:block;margin-top:14px">Hoặc dán JSON:</label><textarea id="paste" spellcheck="false" placeholder='{ "lesson_id": 4, "title_en": "Daily Routine", "vocab": [ … ] }'></textarea>
   <div class="row between"><label class="sw"><input type="checkbox" id="over" role="switch" checked> Ghi đè nếu trùng lesson_id</label><button class="btn main" data-a="import-paste">Nạp JSON đã dán</button></div><ul class="out" id="out" role="status"></ul>`;
@@ -1340,7 +1459,7 @@ async function importFiles(files) { const out = []; for (const f of files) out.p
 const TABS = [['vocab', 'Từ vựng'], ['practice', 'Bài tập'], ['grammar', 'Mẫu câu và ngữ pháp'], ['speaking', 'Speaking'], ['shadowing', 'Shadowing']];
 let ui = { mode: 'list', dir: 'en', deck: null, di: 0, flip: false, filter: 'all', ansAll: false, open: new Set(), hide: false, vi: true, warm: null, mt: 'all' };
 const route = () => { const [p, id, tab] = location.hash.replace(/^#\/?/, '').split('/'); return { p: p || 'home', id: +id || 0, tab }; };
-const voiceBar = () => `<div class="row">${seg('accent', [['en-US', 'Giọng Mỹ'], ['en-GB', 'Giọng Anh']], S.settings.accent, 'Giọng đọc')}${seg('rate', [[0.7, '0.7x'], [0.85, '0.85x'], [1, '1x']], S.settings.rate, 'Tốc độ đọc')}</div>`;
+const voiceBar = () => `<div class="row">${seg('accent', [['en-US', 'Giọng Mỹ'], ['en-GB', 'Giọng Anh']], S.settings.accent, 'Giọng đọc')}${seg('rate', [[0.7, '0.7x'], [0.85, '0.85x'], [1, '1x']], S.settings.rate, 'Tốc độ đọc')}<div class="vsel"><label>Giọng đọc <select data-c="voice">${TTS.options()}</select></label><button class="btn sm" data-a="voice-test">Nghe thử</button></div></div>`;
 const countBar = () => seg('count', [[10, '10 câu'], [20, '20 câu'], ['all', 'Tất cả']], S.settings.count, 'Số câu mỗi lượt');
 
 function applyTheme() { const t = S.settings.theme, d = t === 'auto' ? matchMedia('(prefers-color-scheme:dark)').matches : t === 'dark'; document.documentElement.dataset.theme = d ? 'dark' : 'light'; }
@@ -1469,6 +1588,7 @@ function dataHTML() {
   return `<div class="head"><h1>Quản lý dữ liệu</h1><p class="soft">Mọi thứ được lưu trong trình duyệt này. Đổi máy hoặc xóa dữ liệu trình duyệt thì cần bản sao lưu.</p>${storageOK ? '' : '<p class="note">Trình duyệt đang chặn việc lưu. Tiến độ sẽ mất khi đóng trang, hãy xuất bản sao lưu.</p>'}</div>
   <section class="block"><h2>Import JSON</h2><p class="soft">Nhận một bài, nhiều bài hoặc file sao lưu.</p>${importBox()}</section>
   <section class="block"><h2>Export Backup (.json)</h2><p class="soft">Gồm ${ids.length} bài đã nạp, điểm số, từ đã thuộc, Sổ từ hay sai, ghi chú và chuỗi ngày học.</p><div class="row" style="margin-top:12px"><button class="btn main" data-a="export">Tải bản sao lưu</button></div></section>
+  <section class="block"><h2>Audio gốc (.mp3)</h2><p class="soft">Có file .mp3 thì nút loa phát file đó trước, không có thì dùng giọng máy. Đặt file vào thư mục <b>audio</b> cạnh index.html, hoặc nạp vào trình duyệt này. Đã nạp <span id="mp3n">${Clip.keys.size}</span> file (không nằm trong bản sao lưu).</p><div class="row" style="margin-top:12px"><button class="btn" data-a="mp3-list">Tải danh sách tên file</button><button class="btn" data-a="pick-mp3">Nạp file .mp3</button>${Clip.keys.size ? '<button class="btn" data-a="mp3-clear">Xóa audio đã nạp</button>' : ''}</div><ul class="out" id="mp3out" role="status"></ul></section>
   <section class="block"><h2>Cấu trúc JSON để soạn bài mới</h2><p class="soft">Dùng JSON Schema và bài mẫu khi soạn Bài 4 đến 25.</p><div class="row" style="margin-top:12px"><button class="btn" data-a="schema">Tải JSON Schema</button><button class="btn" data-a="schema-copy">Sao chép JSON Schema</button><button class="btn" data-a="sample">Tải bài mẫu (Bài 3)</button></div></section>
   <section class="block"><h2>Bài đã nạp</h2><div class="tbl"><table><thead><tr><th>Bài</th><th>Tên</th><th>Số từ</th><th>Nguồn</th><th></th></tr></thead><tbody>${ids.map(i => { const c = S.lessons[i], def = DEFAULT_LESSONS.some(d => d.lesson_id === i); return `<tr><td>${i}</td><td><a href="#/lesson/${i}">${esc(info(i).vi)}</a></td><td>${c.data.vocab.length}</td><td>${c.source === 'import' ? 'Đã import' : 'Có sẵn'}</td><td>${c.source === 'import' ? `<button class="btn sm" data-a="unload" data-id="${i}">${def ? 'Về bản có sẵn' : 'Gỡ bài'}</button>` : ''}</td></tr>`; }).join('')}</tbody></table></div></section>
   <section class="block"><h2>Reset tiến độ</h2><p class="soft">Xóa điểm, từ đã thuộc, Sổ từ hay sai, ghi chú và chuỗi ngày học. Bài đã nạp được giữ lại.</p><div class="row" style="margin-top:12px"><button class="btn danger" data-a="reset">Reset tiến độ</button></div></section>`;
@@ -1480,11 +1600,11 @@ function dataHTML() {
 const setS = (k, v) => { S.settings[k] = v; save(); };
 const keepY = f => { const y = scrollY; f(); scrollTo(0, y); };
 const ACT = {
-  say(e) { TTS.say(e.dataset.t, { rate: +e.dataset.r || 0, gender: e.dataset.g || 'f' }).then(() => e.classList.remove('on')); if (e.classList.contains('ic')) e.classList.add('on'); },
+  say(e) { const p = TTS.say(e.dataset.t, { rate: +e.dataset.r || 0, gender: e.dataset.g || 'f' }), my = TTS.tok; p.then(() => my === TTS.tok && e.classList.remove('on')); if (e.classList.contains('ic')) e.classList.add('on'); },
   stop() { TTS.stop(); }, 'play-all'(e) { playAll(e.dataset.d); }, rec(e) { Rec.toggle(e.dataset.id); },
   'nav-open'() { document.body.classList.add('nav-open'); $('#side a')?.focus(); }, 'nav-close'() { document.body.classList.remove('nav-open'); },
   theme() { setS('theme', document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'); applyTheme(); drawChrome(); $('[data-a=theme]').focus(); },
-  accent(e) { setS('accent', e.dataset.v); refresh(e); }, rate(e) { setS('rate', +e.dataset.v); refresh(e); },
+  accent(e) { S.settings.voice = ''; setS('accent', e.dataset.v); refresh(e); }, 'voice-test'() { TTS.test(); }, rate(e) { setS('rate', +e.dataset.v); refresh(e); },
   count(e) { setS('count', e.dataset.v === 'all' ? 'all' : +e.dataset.v); refresh(e); }, sort(e) { setS('sort', e.dataset.v); refresh(e); }, easy(e) { setS('easyFirst', e.dataset.v === 'true'); ui.deck = null; refresh(e); },
   mode(e) { ui.mode = e.dataset.v; ui.deck = null; refresh(e); }, dir(e) { ui.dir = e.dataset.v; ui.flip = false; refresh(e); }, filter(e) { ui.filter = e.dataset.v; ui.deck = null; refresh(e); },
   'mt-tab'(e) { ui.mt = e.dataset.v; refresh(e); },
@@ -1510,6 +1630,8 @@ const ACT = {
   'ans-all'(e) { ui.ansAll = !ui.ansAll; ui.open.clear(); stopTimers(); refresh(e); }, ans(e) { const k = e.dataset.k; ui.open.has(k) ? ui.open.delete(k) : ui.open.add(k); stopTimers(); refresh(e); }, timer(e) { speakTimer(e.dataset.k); },
   'pick-file'() { $('#file').click(); }, async 'import-paste'() { const v = $('#paste').value; if (!v.trim()) return toast('Hãy dán JSON vào ô trước.'); showImport(await importText(v), v); },
   export() { save(); const { lessons, v, ...p } = S; download(`vo-a1-backup-${dayStr()}.json`, { app: 'vo-a1', kind: 'backup', version: 1, exported_at: new Date().toISOString(), lessons: Object.values(lessons).map(c => c.data), progress: p }); toast('Đã tạo bản sao lưu.'); },
+  'pick-mp3'() { $('#mp3').click(); }, 'mp3-list'() { const u = URL.createObjectURL(new Blob(['\uFEFFfile,lesson,text\r\n' + allTexts().map(x => `${Clip.name(x.text)}.mp3,${x.lid},"${x.text.replace(/"/g, '""')}"`).join('\r\n')], { type: 'text/csv' })), a = Object.assign(document.createElement('a'), { href: u, download: 'vo-a1-ten-file-mp3.csv' }); document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(u), 4000); },
+  async 'mp3-clear'() { if (!await ask({ title: 'Xóa audio đã nạp?', body: 'Các file .mp3 bạn đã nạp vào trình duyệt sẽ bị xóa. File trong thư mục audio/ không bị ảnh hưởng.', buttons: [{ label: 'Hủy', value: false }, { label: 'Xóa audio', value: true, cls: 'danger' }] })) return; await Clip.clear(); keepY(render); },
   schema() { download('vo-a1-lesson.schema.json', LESSON_SCHEMA); }, sample() { download('vo-a1-bai-mau.json', DEFAULT_LESSONS[2]); },
   async 'schema-copy'() { const t = JSON.stringify(LESSON_SCHEMA, null, 2); try { await navigator.clipboard.writeText(t); } catch { const a = document.createElement('textarea'); a.value = t; document.body.append(a); a.select(); document.execCommand('copy'); a.remove(); } toast('Đã sao chép JSON Schema.'); },
   async unload(e) { const i = +e.dataset.id, d = DEFAULT_LESSONS.find(x => x.lesson_id === i); if (!await ask({ title: d ? `Đưa Bài ${i} về bản có sẵn?` : `Gỡ Bài ${i}?`, body: 'Nội dung bạn đã import cho bài này sẽ bị xóa. Điểm số vẫn được giữ.', buttons: [{ label: 'Hủy', value: false }, { label: d ? 'Về bản có sẵn' : 'Gỡ bài', value: true, cls: 'danger' }] })) return; if (d) S.lessons[i] = { source: 'default', data: d }; else delete S.lessons[i]; save(); keepY(render); },
@@ -1527,6 +1649,8 @@ document.addEventListener('change', e => {
   const k = e.target.dataset.c;
   if (k === 'seq' || k === 'timed' || k === 'gap') { setS(k, e.target.checked); if (k === 'seq') { keepY(render); $('[data-c=seq]').focus(); } }
   else if (k === 'hide' || k === 'vi') { ui[k] = e.target.checked; TTS.stop(); Rec.stop(); keepY(render); $(`[data-c=${k}]`).focus(); }
+  else if (k === 'voice') TTS.choose(e.target.value);
+  else if (e.target.id === 'mp3') { const f = [...e.target.files]; e.target.value = ''; if (f.length) addClips(f); }
   else if (e.target.id === 'file') { importFiles([...e.target.files]); e.target.value = ''; }
 });
 document.addEventListener('input', e => { const k = e.target.dataset.note; if (k) { if (e.target.value.trim()) S.notes[k] = e.target.value; else delete S.notes[k]; touchDay(); saveSoon(); } });
