@@ -1,0 +1,85 @@
+name: Generate AI neural audio
+
+on:
+  workflow_dispatch:
+    inputs:
+      lessons:
+        description: "Cụm bài: 1-5, 7, 1-3,8 hoặc all"
+        required: true
+        default: "1-5"
+      accent:
+        description: "Giọng Mỹ, giọng Anh hoặc cả hai"
+        type: choice
+        options: [en-US, en-GB, both]
+        default: en-US
+      voice_a:
+        description: "Giọng chính và vai A (mặc định: Ava cho en-US, Sonia cho en-GB)"
+        type: choice
+        options: [default, en-US-AriaNeural]
+        default: default
+
+permissions:
+  contents: write # commit audio
+  pages: write # yêu cầu GitHub Pages dựng lại trang
+
+concurrency:
+  group: generate-audio
+  cancel-in-progress: false
+
+jobs:
+  audio:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - name: Install edge-tts
+        run: pip install "edge-tts>=7.4,<8"
+
+      - name: Generate mp3 and manifest.json
+        env:
+          LESSONS: ${{ inputs.lessons }}
+          ACCENT: ${{ inputs.accent }}
+          VOICE_A: ${{ inputs.voice_a }}
+          PYTHONUNBUFFERED: "1"
+        run: |
+          args=(--lessons "$LESSONS" --accent "$ACCENT" --max-minutes 100)
+          if [ "$VOICE_A" != "default" ]; then args+=(--voice-a "$VOICE_A"); fi
+          python scripts/generate_audio.py "${args[@]}"
+
+      # Chạy cả khi bước trên báo còn thiếu câu, để không mất phần đã tạo
+      - name: Commit and push
+        id: push
+        if: ${{ !cancelled() }}
+        run: |
+          mkdir -p audio
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add audio
+          if git diff --cached --quiet; then
+            echo "Không có file mới."
+            exit 0
+          fi
+          git commit --quiet -m "chore: generate AI neural audio [skip ci]"
+          for i in 1 2 3; do
+            if git push; then
+              echo "pushed=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            git pull --rebase || exit 1
+            sleep 3
+          done
+          exit 1
+
+      # Commit đẩy bằng GITHUB_TOKEN không tự kích hoạt GitHub Pages, nên phải gọi riêng
+      - name: Rebuild GitHub Pages
+        if: ${{ !cancelled() && steps.push.outputs.pushed == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api --method POST "repos/$GITHUB_REPOSITORY/pages/builds" \
+            || echo "::warning::Không gọi được GitHub Pages. Hãy sửa một file bất kỳ trên web rồi Commit để trang cập nhật."
