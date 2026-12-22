@@ -2,8 +2,8 @@
 """Tạo file .mp3 giọng AI Neural cho Vở A1 (mr-alex-a1) bằng edge-tts.
 
 Bài học được đọc từ hai nơi, theo đúng cấu trúc app đang dùng:
-  1. DEFAULT_LESSONS trong index.html (Bài 1-3)
-  2. mọi file lessons/*.json (một bài, một mảng bài, hoặc file sao lưu {"lessons": [...]});
+1. DEFAULT_LESSONS trong index.html (Bài 1-3)
+2. mọi file lessons/*.json (một bài, một mảng bài, hoặc file sao lưu {"lessons": [...]});
      bài trùng lesson_id trong lessons/ sẽ thay bài trong index.html
 
 Ví dụ:
@@ -74,6 +74,12 @@ def load_lessons(root: Path) -> dict[int, dict]:
         m = re.search(r"const DEFAULT_LESSONS\s*=\s*(?=\[)", html)
         if m:
             add(json.JSONDecoder().raw_decode(html, m.end())[0], "index.html")
+    root_json = root / "lessons.json"
+    if root_json.exists():
+        try:
+            add(json.loads(root_json.read_text(encoding="utf-8-sig")), "lessons.json")
+        except json.JSONDecodeError as e:
+            sys.exit(f"File lessons.json không phải JSON hợp lệ: {e}")
     for f in sorted((root / "lessons").glob("*.json")):
         try:
             add(json.loads(f.read_text(encoding="utf-8-sig")), f"lessons/{f.name}")
