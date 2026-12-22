@@ -843,14 +843,28 @@ const activeMistakes = () => Object.entries(S.mistakes).map(([k, m]) => ({ m, w:
 /* =====================================================================
    3. GIỌNG ĐỌC, GHI ÂM
    ===================================================================== */
-/* ---------- audio gốc .mp3: ưu tiên phát trước, không có thì mới dùng giọng máy ----------
-   Đặt file vào thư mục audio/ cạnh index.html, hoặc nạp ở mục Quản lý dữ liệu (lưu trong IndexedDB, tách khỏi localStorage).
-   Tên file lấy từ chính câu đọc: "I'm fine. Thanks." -> audio/im-fine-thanks.mp3 */
+/* ---------- audio .mp3: ưu tiên phát trước, không có thì mới dùng giọng máy ----------
+   Thứ tự: 1) file bạn tự nạp ở mục Quản lý dữ liệu (IndexedDB)
+           2) giọng AI Neural trong audio/manifest.json, do scripts/generate_audio.py tạo
+           3) audio/<tên câu>.mp3 đặt tay, chỉ thử khi không có manifest: "I'm fine. Thanks." -> audio/im-fine-thanks.mp3 */
 const Clip = {
-  dir: 'audio/', keys: new Set(), mem: new Map(), miss: new Set(), db: null, el: null, done: null,
+  dir: 'audio/', keys: new Set(), mem: new Map(), miss: new Set(), db: null, el: null, done: null, man: null, ready: null, bad: new Map(),
   name: t => String(t).toLowerCase().normalize('NFD').replace(/[\u0300-\u036f'’‘]/g, '').replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 90).replace(/-$/, ''),
   req: r => new Promise((ok, no) => { r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error); }),
+  key: t => String(t).normalize('NFC').replace(/[\u2018\u2019\u02bc`]/g, "'").replace(/[\u201c\u201d]/g, '"').replace(/\u2026/g, ' ').replace(/\s+/g, ' ').trim(), // phải giống norm() trong generate_audio.py
   store(mode) { return this.db.transaction('mp3', mode).objectStore('mp3'); },
+  async loadManifest() { // mở bằng file:// hoặc chưa có manifest thì im lặng bỏ qua
+    if (!/^https?:$/.test(location.protocol)) return;
+    try { const r = await fetch(this.dir + 'manifest.json', { cache: 'no-cache' }), m = r.ok ? await r.json() : null; if (m?.files && this.total(m)) this.man = m; } catch { /* bỏ qua */ }
+    if (this.man) { $$('.vsel label').forEach(l => { l.firstChild.data = 'Giọng máy '; }); const n = $('#mp3ai'); if (n) n.textContent = this.aiNote(); }
+  },
+  total: m => Object.values(m?.files || {}).reduce((a, f) => a + Object.keys(f).length, 0),
+  aiNote() { return this.man ? `Đang có ${this.total(this.man)} câu giọng AI từ audio/manifest.json. ` : ''; },
+  neural(text, gender) { // các file dùng được, theo thứ tự: đúng giọng Mỹ/Anh đang chọn, rồi giọng còn lại
+    if (!this.man) return [];
+    const k = this.key(text), f = this.man.files, a = S.settings.accent, all = [a, ...Object.keys(f).filter(x => x !== a)];
+    return [gender, gender === 'm' ? 'f' : ''].filter(Boolean).flatMap(g => all.map(x => f[x]?.[g + '|' + k])).filter(p => p && !(this.bad.get(p) > Date.now()));
+  },
   async init() {
     try {
       const o = indexedDB.open('mralex_a1_audio', 1); o.onupgradeneeded = () => o.result.createObjectStore('mp3');
@@ -868,23 +882,27 @@ const Clip = {
     return { n, odd, kept };
   },
   async clear() { this.keys.clear(); this.mem.clear(); this.miss.clear(); if (this.db) try { await this.req(this.store('readwrite').clear()); } catch { /* bỏ qua */ } },
-  async source(k) {
+  async source(k, text, gender) {
     if (this.keys.has(k)) {
       let b = this.mem.get(k); if (!b && this.db) try { b = await this.req(this.store('readonly').get(k)); } catch { /* bỏ qua */ }
       if (b) return URL.createObjectURL(b);
     }
+    if (this.ready) { await Promise.race([this.ready, new Promise(r => setTimeout(r, 1500))]); this.ready = null; } // bấm loa khi trang vừa mở
+    if (this.man) return this.neural(text, gender)[0] || null;
     return this.miss.has(k) ? null : this.dir + k + '.mp3';
   },
-  async play(text, rate, alive) { // true: đã phát xong; false: không có hoặc không phát được
+  async play(text, rate, alive, gender = 'f') { // true: đã phát xong; false: không có hoặc không phát được
     const k = this.name(text); if (!k) return false;
-    const src = await this.source(k); if (!src || !alive()) return false;
-    const own = src.startsWith('blob:');
+    const src = await this.source(k, text, gender); if (!src || !alive()) return false;
+    const own = src.startsWith('blob:'), ai = !!this.man && !own;
     return new Promise(res => {
       const a = this.el = new Audio(); let on = false, slow;
       const end = r => { if (this.done !== end) return; this.done = null; clearTimeout(slow); a.onended = a.onerror = a.onplaying = null; a.pause(); if (own) URL.revokeObjectURL(src); res(r); };
       this.done = end; a.onplaying = () => { on = true; clearTimeout(slow); }; a.onended = () => end(true);
-      a.onerror = () => { if (!own && !on) this.miss.add(k); end(false); };
-      a.preload = 'auto'; a.src = src; a.defaultPlaybackRate = a.playbackRate = rate; slow = setTimeout(() => end(false), 1500);
+      const fail = () => { if (ai) this.bad.set(src, Date.now() + 30000); end(false); }; // lỗi mạng: 30 giây sau thử lại file này
+      a.onerror = () => { if (!own && !ai && !on) this.miss.add(k); fail(); };
+      a.preload = 'auto'; a.src = src; a.defaultPlaybackRate = a.playbackRate = rate; a.preservesPitch = a.webkitPreservesPitch = true; // đọc chậm không bị trầm giọng
+      slow = setTimeout(fail, ai ? 5000 : 1500);
       a.play().catch(() => { if (!a.error) end(false); });
     });
   },
@@ -932,7 +950,7 @@ const TTS = {
   async say(text, { rate, gender = 'f', keep = false, voiceOnly = false, onvoice } = {}) {
     if (!keep) this.stop();
     const my = this.tok, alive = () => my === this.tok, r = rate || S.settings.rate; this.last = text;
-    if (!voiceOnly && await Clip.play(text, r, alive)) return alive();
+    if (!voiceOnly && await Clip.play(text, r, alive, gender)) return alive();
     if (!alive()) return false;
     if (!this.ok) { this.warn('Trình duyệt này không hỗ trợ đọc tiếng Anh. Hãy mở bằng Chrome, Edge hoặc Safari.'); return false; }
     if (!this.voices.length) this.load();
@@ -980,7 +998,7 @@ const TTS = {
   },
   test() { this.bad.clear(); this.told = 0; this.say("Hello! Nice to meet you. What's your name?", { voiceOnly: true, onvoice: v => { this.told = 0; this.warn(`Đang phát bằng ${v ? v.name : 'giọng mặc định của máy'}. Nếu không nghe thấy, hãy kiểm tra âm lượng máy và xem tab này có bị tắt tiếng không.`); } }); }
 };
-Clip.init(); TTS.init();
+Clip.init(); Clip.ready = Clip.loadManifest(); TTS.init();
 const sayOf = v => v.say || v.word.replace(/…/g, ' ');
 
 const REC_BLOCKED = 'Trình duyệt không cho dùng micro khi mở file trực tiếp hoặc bạn chưa cấp quyền. Bạn vẫn nghe mẫu, xem IPA và đọc theo bình thường.';
@@ -1459,7 +1477,7 @@ async function importFiles(files) { const out = []; for (const f of files) out.p
 const TABS = [['vocab', 'Từ vựng'], ['practice', 'Bài tập'], ['grammar', 'Mẫu câu và ngữ pháp'], ['speaking', 'Speaking'], ['shadowing', 'Shadowing']];
 let ui = { mode: 'list', dir: 'en', deck: null, di: 0, flip: false, filter: 'all', ansAll: false, open: new Set(), hide: false, vi: true, warm: null, mt: 'all' };
 const route = () => { const [p, id, tab] = location.hash.replace(/^#\/?/, '').split('/'); return { p: p || 'home', id: +id || 0, tab }; };
-const voiceBar = () => `<div class="row">${seg('accent', [['en-US', 'Giọng Mỹ'], ['en-GB', 'Giọng Anh']], S.settings.accent, 'Giọng đọc')}${seg('rate', [[0.7, '0.7x'], [0.85, '0.85x'], [1, '1x']], S.settings.rate, 'Tốc độ đọc')}<div class="vsel"><label>Giọng đọc <select data-c="voice">${TTS.options()}</select></label><button class="btn sm" data-a="voice-test">Nghe thử</button></div></div>`;
+const voiceBar = () => `<div class="row">${seg('accent', [['en-US', 'Giọng Mỹ'], ['en-GB', 'Giọng Anh']], S.settings.accent, 'Giọng đọc')}${seg('rate', [[0.7, '0.7x'], [0.85, '0.85x'], [1, '1x']], S.settings.rate, 'Tốc độ đọc')}<div class="vsel"><label>${Clip.man ? 'Giọng máy' : 'Giọng đọc'} <select data-c="voice">${TTS.options()}</select></label><button class="btn sm" data-a="voice-test">Nghe thử</button></div></div>`;
 const countBar = () => seg('count', [[10, '10 câu'], [20, '20 câu'], ['all', 'Tất cả']], S.settings.count, 'Số câu mỗi lượt');
 
 function applyTheme() { const t = S.settings.theme, d = t === 'auto' ? matchMedia('(prefers-color-scheme:dark)').matches : t === 'dark'; document.documentElement.dataset.theme = d ? 'dark' : 'light'; }
@@ -1588,7 +1606,7 @@ function dataHTML() {
   return `<div class="head"><h1>Quản lý dữ liệu</h1><p class="soft">Mọi thứ được lưu trong trình duyệt này. Đổi máy hoặc xóa dữ liệu trình duyệt thì cần bản sao lưu.</p>${storageOK ? '' : '<p class="note">Trình duyệt đang chặn việc lưu. Tiến độ sẽ mất khi đóng trang, hãy xuất bản sao lưu.</p>'}</div>
   <section class="block"><h2>Import JSON</h2><p class="soft">Nhận một bài, nhiều bài hoặc file sao lưu.</p>${importBox()}</section>
   <section class="block"><h2>Export Backup (.json)</h2><p class="soft">Gồm ${ids.length} bài đã nạp, điểm số, từ đã thuộc, Sổ từ hay sai, ghi chú và chuỗi ngày học.</p><div class="row" style="margin-top:12px"><button class="btn main" data-a="export">Tải bản sao lưu</button></div></section>
-  <section class="block"><h2>Audio gốc (.mp3)</h2><p class="soft">Có file .mp3 thì nút loa phát file đó trước, không có thì dùng giọng máy. Đặt file vào thư mục <b>audio</b> cạnh index.html, hoặc nạp vào trình duyệt này. Đã nạp <span id="mp3n">${Clip.keys.size}</span> file (không nằm trong bản sao lưu).</p><div class="row" style="margin-top:12px"><button class="btn" data-a="mp3-list">Tải danh sách tên file</button><button class="btn" data-a="pick-mp3">Nạp file .mp3</button>${Clip.keys.size ? '<button class="btn" data-a="mp3-clear">Xóa audio đã nạp</button>' : ''}</div><ul class="out" id="mp3out" role="status"></ul></section>
+  <section class="block"><h2>Audio gốc (.mp3)</h2><p class="soft"><span id="mp3ai">${Clip.aiNote()}</span>Có file .mp3 thì nút loa phát file đó trước, không có thì dùng giọng máy. Đặt file vào thư mục <b>audio</b> cạnh index.html, hoặc nạp vào trình duyệt này. Đã nạp <span id="mp3n">${Clip.keys.size}</span> file (không nằm trong bản sao lưu).</p><div class="row" style="margin-top:12px"><button class="btn" data-a="mp3-list">Tải danh sách tên file</button><button class="btn" data-a="pick-mp3">Nạp file .mp3</button>${Clip.keys.size ? '<button class="btn" data-a="mp3-clear">Xóa audio đã nạp</button>' : ''}</div><ul class="out" id="mp3out" role="status"></ul></section>
   <section class="block"><h2>Cấu trúc JSON để soạn bài mới</h2><p class="soft">Dùng JSON Schema và bài mẫu khi soạn Bài 4 đến 25.</p><div class="row" style="margin-top:12px"><button class="btn" data-a="schema">Tải JSON Schema</button><button class="btn" data-a="schema-copy">Sao chép JSON Schema</button><button class="btn" data-a="sample">Tải bài mẫu (Bài 3)</button></div></section>
   <section class="block"><h2>Bài đã nạp</h2><div class="tbl"><table><thead><tr><th>Bài</th><th>Tên</th><th>Số từ</th><th>Nguồn</th><th></th></tr></thead><tbody>${ids.map(i => { const c = S.lessons[i], def = DEFAULT_LESSONS.some(d => d.lesson_id === i); return `<tr><td>${i}</td><td><a href="#/lesson/${i}">${esc(info(i).vi)}</a></td><td>${c.data.vocab.length}</td><td>${c.source === 'import' ? 'Đã import' : 'Có sẵn'}</td><td>${c.source === 'import' ? `<button class="btn sm" data-a="unload" data-id="${i}">${def ? 'Về bản có sẵn' : 'Gỡ bài'}</button>` : ''}</td></tr>`; }).join('')}</tbody></table></div></section>
   <section class="block"><h2>Reset tiến độ</h2><p class="soft">Xóa điểm, từ đã thuộc, Sổ từ hay sai, ghi chú và chuỗi ngày học. Bài đã nạp được giữ lại.</p><div class="row" style="margin-top:12px"><button class="btn danger" data-a="reset">Reset tiến độ</button></div></section>`;
